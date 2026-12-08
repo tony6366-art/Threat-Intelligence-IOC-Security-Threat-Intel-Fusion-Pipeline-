@@ -1,23 +1,249 @@
-"""전체 파이프라인 실행: 데이터 생성 -> IOC 정규화 -> 매칭 -> 스코어링 -> CSV/그래프 저장."""
+"""Threat Intelligence IOC Matching & Scoring Pipeline 
+
+방화벽 로그와 IOC 피드(모두 합성 데이터)를 매칭해 IP별 위협 점수(0~100)와 심각도를 산출합니다.
+데이터 생성 -> IOC 정규화/중복병합 -> src/dst 양방향 매칭 -> 스코어링 -> CSV/그래프 저장
+
+실행:  pip install pandas numpy matplotlib requests
+       python ioc_pipeline.py
+       (선택) VT_API_KEY 환경변수 설정 후  python ioc_pipeline.py --vt-top 4
+"""
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
+import time
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
-from ti_pipeline.data_gen import generate_synthetic_iocs, generate_synthetic_logs
-from ti_pipeline.ioc import normalize_iocs
-from ti_pipeline.matching import match_logs_with_iocs
-from ti_pipeline.scoring import compute_threat_scores
+# ============================================================ 1. 모의 데이터 생성
+REF_TIME = pd.Timestamp("2026-12-01 00:00:00")  # 고정 기준 시각 -> 재현 가능
+INTERNAL_SUBNETS = ["10.0.0.", "10.0.1.", "192.168.0.", "172.16.0."]
+MALICIOUS_SUBNETS = ["45.83.12.", "185.23.44.", "222.122.31.", "91.240.118."]  # 전부 공인 IP
+_BENIGN_FIRST_OCTETS = [8, 13, 34, 52, 104, 142, 151, 203]  # 악성 대역과 겹치지 않는 첫 옥텟
+THREAT_TYPES = ["C2 Server", "Brute Force", "Port Scan", "Malware Hosting", "Phishing", "Botnet"]
+SOURCES = ["AbuseIPDB", "VirusTotal", "OTX", "Internal-IR", "ET-Open"]
 
+
+def _internal_ips(rng, k):
+    net, host = rng.integers(0, len(INTERNAL_SUBNETS), k), rng.integers(1, 255, k)
+    return np.array([f"{INTERNAL_SUBNETS[n]}{h}" for n, h in zip(net, host)], dtype=object)
+
+
+def _benign_external_ips(rng, k):
+    a = rng.choice(_BENIGN_FIRST_OCTETS, k)
+    b, c, d = rng.integers(0, 256, k), rng.integers(0, 256, k), rng.integers(1, 255, k)
+    return np.array([f"{w}.{x}.{y}.{z}" for w, x, y, z in zip(a, b, c, d)], dtype=object)
+
+
+def generate_synthetic_iocs(n_rows: int = 300, n_unique: int = 120, seed: int = 123) -> pd.DataFrame:
+    """IOC 피드 모사: 같은 IP가 여러 소스에서 중복 보고되고, 일부는 공백/사설IP/형식오류가 섞인 지저분한 데이터."""
+    rng = np.random.default_rng(seed)
+    uniq = [f"{MALICIOUS_SUBNETS[i]}{h}" for i, h in
+            zip(rng.integers(0, len(MALICIOUS_SUBNETS), n_unique * 2), rng.integers(1, 255, n_unique * 2))]
+    uniq = list(dict.fromkeys(uniq))[:n_unique]
+
+    ips = rng.choice(uniq, n_rows)
+    messy = rng.random(n_rows) < 0.05
+    df = pd.DataFrame({
+        "indicator": [f" {ip} " if m else ip for ip, m in zip(ips, messy)],
+        "indicator_type": "ipv4",
+        "threat_type": rng.choice(THREAT_TYPES, n_rows),
+        "source": rng.choice(SOURCES, n_rows),
+        "base_score": np.round(np.clip(rng.normal(70, 20, n_rows), 1, 100), 1),
+        "first_seen": [(REF_TIME - pd.Timedelta(days=int(d))).date().isoformat() for d in rng.integers(1, 60, n_rows)],
+    })
+    junk = pd.DataFrame({  # 사설 IP, 옥텟 누락, 범위 초과 -> normalize_iocs 에서 제거되어야 함
+        "indicator": ["10.0.0.13", "192.168.0.77", "222.122.31", "999.1.1.1", "172.16.0.5"],
+        "indicator_type": "ipv4", "threat_type": "Botnet", "source": "OTX",
+        "base_score": 90.0, "first_seen": REF_TIME.date().isoformat(),
+    })
+    return pd.concat([df, junk], ignore_index=True)
+
+
+def generate_synthetic_logs(iocs: pd.DataFrame, n_rows: int = 5000, seed: int = 42,
+                            attack_rate: float = 0.05, days: int = 7) -> pd.DataFrame:
+    """방화벽 로그 모사. 공격 이벤트는 IOC IP가 inbound 스캔의 src, 또는 outbound C2 통신의 dst 로 등장.
+    is_injected_attack 은 정합성 검증용 정답 라벨이며 스코어링에는 쓰이지 않는다."""
+    rng = np.random.default_rng(seed)
+    n = n_rows
+
+    event_time = REF_TIME - pd.to_timedelta(rng.integers(0, days * 86400, n), unit="s")
+    outbound = rng.random(n) < 0.6
+    internal, external = _internal_ips(rng, n), _benign_external_ips(rng, n)
+    src_ip = np.where(outbound, internal, external).astype(object)
+    dst_ip = np.where(outbound, external, internal).astype(object)
+
+    dst_port = np.where(outbound, rng.choice([53, 80, 443, 443, 8080], n), rng.choice([22, 80, 443, 3389, 5432], n))
+    action = np.where(outbound, rng.choice(["ALLOW", "DENY"], n, p=[0.95, 0.05]),
+                      rng.choice(["ALLOW", "DENY"], n, p=[0.6, 0.4]))
+
+    is_attack = rng.random(n) < attack_rate
+    k = int(is_attack.sum())
+    mal_pool = np.array(sorted(iocs["indicator"].astype(str).str.strip().str.lower().unique()), dtype=object)
+    w = 1.0 / (np.arange(len(mal_pool)) + 1.0)  # 상위 일부 IP에 이벤트 집중
+    rng.shuffle(mal_pool)
+    mal_ips = rng.choice(mal_pool, k, p=w / w.sum())
+    atk_out = rng.random(k) < 0.5
+
+    idx = np.where(is_attack)[0]
+    src_ip[idx] = np.where(atk_out, internal[idx], mal_ips)
+    dst_ip[idx] = np.where(atk_out, mal_ips, internal[idx])
+    dst_port[idx] = np.where(atk_out, rng.choice([443, 8080, 4444], k), rng.choice([22, 23, 445, 1433, 3306, 3389], k))
+    action[idx] = np.where(atk_out, rng.choice(["ALLOW", "DENY"], k, p=[0.8, 0.2]),
+                           rng.choice(["ALLOW", "DENY"], k, p=[0.3, 0.7]))
+
+    return pd.DataFrame({
+        "event_id": np.arange(1, n + 1), "event_time": event_time,
+        "src_ip": src_ip, "dst_ip": dst_ip,
+        "src_port": rng.integers(1024, 65536, n), "dst_port": dst_port,
+        "protocol": rng.choice(["TCP", "UDP"], n, p=[0.75, 0.25]), "action": action,
+        "bytes_sent": np.maximum(40, rng.lognormal(7, 1, n).astype(int)),
+        "bytes_received": np.maximum(40, rng.lognormal(7, 1, n).astype(int)),
+        "is_injected_attack": is_attack.astype(int),
+    }).sort_values("event_time").reset_index(drop=True)
+
+
+# ============================================================ 2. IOC 정규화 / 중복 병합
+def _is_public_ipv4(value: str) -> bool:
+    try:
+        return ipaddress.IPv4Address(value).is_global
+    except ValueError:
+        return False
+
+
+def normalize_iocs(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """공백/대소문자 통일, IPv4 형식 오류·사설 대역 제거, 같은 IP는 1행으로 병합
+    (병합하지 않으면 로그와 join 시 이벤트가 중복 집계된다)."""
+    df = raw.copy()
+    for col in ("indicator", "indicator_type", "threat_type", "source"):
+        df[col] = df[col].astype(str).str.strip()
+    df["indicator"] = df["indicator"].str.lower()
+    df["indicator_type"] = df["indicator_type"].str.lower()
+    df["base_score"] = pd.to_numeric(df["base_score"], errors="coerce").fillna(50.0).clip(0, 100)
+
+    stats = {"raw_rows": len(df)}
+    df = df[df["indicator_type"] == "ipv4"]
+    valid = df["indicator"].map(_is_public_ipv4)
+    stats["dropped_invalid_or_private"] = int((~valid).sum())
+    df = df[valid]
+
+    clean = df.groupby("indicator", as_index=False).agg(
+        base_score=("base_score", "max"),
+        threat_types=("threat_type", lambda s: "|".join(sorted(set(s)))),
+        sources=("source", lambda s: "|".join(sorted(set(s)))),
+        first_seen=("first_seen", "min"),
+        ioc_records=("indicator", "size"),
+    )
+    stats["unique_indicators"] = len(clean)
+    return clean, stats
+
+
+# ============================================================ 3. 로그 <-> IOC 매칭 (src/dst 양방향)
+def match_logs_with_iocs(logs: pd.DataFrame, iocs: pd.DataFrame) -> pd.DataFrame:
+    """src_ip / dst_ip 를 각각 IOC 와 join. matched_side(src_ip|dst_ip), peer_ip(반대편 IP) 컬럼 추가."""
+    logs = logs.copy()
+    for col in ("src_ip", "dst_ip"):
+        logs[col] = logs[col].astype(str).str.strip().str.lower()
+
+    parts = []
+    for side, other in (("src_ip", "dst_ip"), ("dst_ip", "src_ip")):
+        m = logs.merge(iocs, left_on=side, right_on="indicator", how="inner")
+        m["matched_side"] = side
+        m["peer_ip"] = m[other]
+        parts.append(m)
+    return pd.concat(parts, ignore_index=True)
+
+
+# ============================================================ 4. 위협 스코어링 (0~100)
+WEIGHTS = {"base": 0.50, "volume": 0.30, "recency": 0.20}
+VOLUME_CAP = 50          # 이벤트 50건에서 volume 점수 포화
+RECENCY_TAU_DAYS = 2.0   # 마지막 관측 후 2일마다 e^-1 로 감쇠
+SEVERITY_BINS = [-0.01, 40, 60, 80, 100.0]
+SEVERITY_LABELS = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+
+
+def compute_threat_scores(matched: pd.DataFrame, ref_time: pd.Timestamp | None = None) -> pd.DataFrame:
+    """final_score = 100 * (0.5*base/100 + 0.3*volume + 0.2*recency)
+    volume = min(log1p(이벤트 수)/log1p(50), 1), recency = exp(-(기준시각-마지막 관측)/2일).
+    세 항이 모두 0~1 이라 점수는 구조적으로 0~100 을 넘지 않는다."""
+    if matched.empty:
+        return pd.DataFrame()
+    ref = ref_time if ref_time is not None else matched["event_time"].max()
+
+    out = matched.groupby("indicator").agg(
+        base_score=("base_score", "first"),
+        event_count=("event_id", "nunique"),
+        affected_hosts=("peer_ip", "nunique"),
+        deny_count=("action", lambda s: int((s == "DENY").sum())),
+        last_seen=("event_time", "max"),
+        threat_types=("threat_types", "first"),
+        sources=("sources", "first"),
+    ).reset_index()
+
+    out["deny_ratio"] = (out["deny_count"] / out["event_count"]).round(3)
+    out["volume_factor"] = np.minimum(np.log1p(out["event_count"]) / np.log1p(VOLUME_CAP), 1.0)
+    age_days = (ref - out["last_seen"]).dt.total_seconds() / 86400.0
+    out["recency_factor"] = np.exp(-age_days / RECENCY_TAU_DAYS)
+    out["final_score"] = (100.0 * (WEIGHTS["base"] * out["base_score"] / 100.0
+                                   + WEIGHTS["volume"] * out["volume_factor"]
+                                   + WEIGHTS["recency"] * out["recency_factor"])).round(2)
+    out["severity"] = pd.cut(out["final_score"], SEVERITY_BINS, labels=SEVERITY_LABELS).astype(str)
+    return out.sort_values("final_score", ascending=False).reset_index(drop=True)
+
+
+# ============================================================ 5. [선택] VirusTotal 평판 조회
+VT_URL = "https://www.virustotal.com/api/v3/ip_addresses/{ip}"
+
+
+def vt_reputation_score(data: dict) -> float:
+    """last_analysis_stats 로 0~100 평판 점수: (malicious + 0.5*suspicious) / total."""
+    stats = data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+    total = sum(stats.get(k, 0) for k in ("malicious", "suspicious", "harmless", "undetected"))
+    if total == 0:
+        return 0.0
+    return round((stats.get("malicious", 0) + 0.5 * stats.get("suspicious", 0)) / total * 100.0, 1)
+
+
+def vt_query_ip(ip: str, api_key: str, retries: int = 3, backoff: float = 20.0, timeout: float = 10.0) -> dict:
+    import requests
+    if not api_key:
+        raise ValueError("VT_API_KEY 가 설정되지 않았습니다.")
+    for attempt in range(retries):
+        resp = requests.get(VT_URL.format(ip=ip), headers={"x-apikey": api_key.strip()}, timeout=timeout)
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 429 and attempt < retries - 1:  # 무료 키는 분당 4회 제한
+            time.sleep(backoff)
+            continue
+        raise RuntimeError(f"VirusTotal 호출 실패: status={resp.status_code}, body={resp.text[:200]}")
+    raise RuntimeError("VirusTotal 호출 재시도 초과")
+
+
+def enrich_top_ips(scores: pd.DataFrame, api_key: str, top_n: int = 4, sleep_s: float = 15.0) -> pd.DataFrame:
+    import requests
+    out = scores.copy()
+    out["vt_score"] = float("nan")
+    for i, ip in enumerate(out["indicator"].head(top_n)):
+        try:
+            out.loc[out["indicator"] == ip, "vt_score"] = vt_reputation_score(vt_query_ip(ip, api_key))
+        except (RuntimeError, requests.RequestException) as exc:
+            print(f"[WARN] {ip}: {exc}")
+        if i < top_n - 1:
+            time.sleep(sleep_s)
+    return out
+
+
+# ============================================================ 6. 실행
 SEV_COLORS = {"CRITICAL": "#c0392b", "HIGH": "#e67e22", "MEDIUM": "#f1c40f", "LOW": "#7f8c8d"}
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rows", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="outputs")
@@ -25,18 +251,16 @@ def main() -> None:
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    raw_iocs = generate_synthetic_iocs()
-    iocs, ioc_stats = normalize_iocs(raw_iocs)
+    iocs, ioc_stats = normalize_iocs(generate_synthetic_iocs())
     logs = generate_synthetic_logs(iocs, n_rows=args.rows, seed=args.seed)
     matched = match_logs_with_iocs(logs, iocs)
     scores = compute_threat_scores(matched, ref_time=logs["event_time"].max())
 
     key = os.environ.get("VT_API_KEY", "")
     if args.vt_top > 0 and key:
-        from ti_pipeline.virustotal import enrich_top_ips
         scores = enrich_top_ips(scores, key, top_n=args.vt_top)
 
-    # ---- 파이프라인 정확성 점검 (정답 라벨은 스코어링에 쓰이지 않음) ----
+    # 파이프라인 정합성 점검 (정답 라벨은 스코어링에 쓰이지 않음. 실제 탐지 성능이 아님)
     matched_ids = set(matched["event_id"])
     injected_ids = set(logs.loc[logs["is_injected_attack"] == 1, "event_id"])
     tp = len(matched_ids & injected_ids)
@@ -68,4 +292,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
